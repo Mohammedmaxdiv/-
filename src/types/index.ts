@@ -1,6 +1,8 @@
+import type { InteractiveBlock } from '@/src/interactive/schemas/protocol';
+
 export type ProviderId = 'gemini' | 'grok' | 'local';
 
-export type AppPage = 'chat' | 'chats' | 'multi-device' | 'api-keys' | 'files' | 'settings';
+export type AppPage = 'chat' | 'chats' | 'multi-device' | 'tasks' | 'api-keys' | 'files' | 'settings';
 
 export type AppLanguage = 'ar' | 'en';
 export type AppTheme = 'light' | 'dark';
@@ -63,6 +65,53 @@ export interface GeneratedArtifact {
   createdAt: number;
 }
 
+export type TaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface AppTaskStep {
+  id: string;
+  label: string;
+  status: TaskStatus;
+  detail?: string;
+  startedAt?: number;
+  endedAt?: number;
+}
+
+export interface AppTaskEvent {
+  timestamp: number;
+  level: 'info' | 'warning' | 'error' | 'success';
+  message: string;
+}
+
+export interface AppTask {
+  taskId: string;
+  name: string;
+  kind:
+    | 'api_request'
+    | 'file_analysis'
+    | 'archive_extract'
+    | 'file_create'
+    | 'web_browse'
+    | 'cluster_discover'
+    | 'cluster_connect'
+    | 'cluster_task'
+    | 'model_process';
+  deviceId: string;
+  deviceName: string;
+  status: TaskStatus;
+  startedAt: number;
+  endedAt?: number;
+  progressPercent: number | null; // Strictly null unless deterministic steps/bytes are known
+  estimatedRemainingMs: number | null;
+  currentStageLabel?: string;
+  details?: string;
+  error?: string;
+  cancellable: boolean;
+  conversationId?: string;
+  messageId?: string;
+  steps: AppTaskStep[];
+  events: AppTaskEvent[];
+}
+
 export interface ChatMessage {
   id: string;
   conversationId: string;
@@ -72,6 +121,8 @@ export interface ChatMessage {
   thinkingDurationMs?: number;
   toolActivities?: ToolActivityItem[];
   generatedArtifacts?: GeneratedArtifact[];
+  uiBlocks?: InteractiveBlock[];
+  taskId?: string;
   createdAt: number;
   providerId?: ProviderId;
   modelId?: string;
@@ -167,6 +218,7 @@ export interface StreamEvent {
     | 'tool_start'
     | 'tool_end'
     | 'artifact_created'
+    | 'ui_blocks'
     | 'done'
     | 'error'
     | 'key_rotated';
@@ -177,9 +229,11 @@ export interface StreamEvent {
   toolDetail?: string;
   toolStatus?: 'running' | 'completed' | 'error';
   artifact?: GeneratedArtifact & { base64?: string };
+  uiBlocks?: InteractiveBlock[];
   error?: string;
   errorCode?: 'QUOTA_EXCEEDED' | 'INVALID_KEY' | 'NETWORK' | 'BAD_REQUEST' | 'PROVIDER_ERROR' | 'ABORTED';
   rotatedFromKeyId?: string;
   rotatedToKeyId?: string;
   usedKeyId?: string;
 }
+
