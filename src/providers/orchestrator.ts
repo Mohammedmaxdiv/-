@@ -43,9 +43,12 @@ export interface OrchestratedStreamParams {
   modelId: string;
   messages: ChatMessage[];
   attachedFiles: StoredFile[];
+  savedFiles?: StoredFile[];
   systemPrompt?: string;
   apiKeys: ApiKeyEntry[];
   useServerGeminiFallback: boolean;
+  includeThoughts?: boolean;
+  enableTools?: boolean;
   signal: AbortSignal;
   onKeyStatusChange?: (keyId: string, status: KeyStatus, errorMessage?: string) => void;
 }
@@ -83,8 +86,11 @@ export async function* streamWithKeyRotation(
         modelId: params.modelId,
         messages: params.messages,
         attachedFiles: params.attachedFiles,
+        savedFiles: params.savedFiles,
         systemPrompt: params.systemPrompt,
         useServerFallback: true,
+        includeThoughts: params.includeThoughts,
+        enableTools: params.enableTools,
         signal: params.signal,
       });
       return;
@@ -108,12 +114,25 @@ export async function* streamWithKeyRotation(
       modelId: params.modelId,
       messages: params.messages,
       attachedFiles: params.attachedFiles,
+      savedFiles: params.savedFiles,
       systemPrompt: params.systemPrompt,
       apiKey: currentKey.secretKey,
       useServerFallback: false,
+      includeThoughts: params.includeThoughts,
+      enableTools: params.enableTools,
       signal: params.signal,
     })) {
-      if (event.type === 'delta') {
+      if (
+        event.type === 'thought_delta' ||
+        event.type === 'tool_start' ||
+        event.type === 'tool_end' ||
+        event.type === 'artifact_created'
+      ) {
+        if (!emittedAnyDelta) {
+          params.onKeyStatusChange?.(currentKey.id, 'valid');
+        }
+        yield { ...event, usedKeyId: currentKey.id };
+      } else if (event.type === 'delta') {
         if (!emittedAnyDelta) {
           params.onKeyStatusChange?.(currentKey.id, 'valid');
         }

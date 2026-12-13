@@ -7,6 +7,7 @@ import {
   type KeyTestResult,
   type ProviderSendOptions,
 } from '@/src/providers/base';
+import { blobToBase64 } from '@/src/services/fileParser';
 
 export const GEMINI_MODELS: ModelInfo[] = [
   {
@@ -123,6 +124,19 @@ export class GeminiProvider implements AIProvider {
       if (fullSystemInstruction) {
         body.systemInstruction = { parts: [{ text: fullSystemInstruction }] };
       }
+      if (
+        options.includeThoughts !== false &&
+        (options.modelId.startsWith('gemini-4') || options.modelId.startsWith('gemini-3'))
+      ) {
+        body.generationConfig = {
+          thinkingConfig: {
+            includeThoughts: true,
+            ...(options.modelId === 'gemini-4-hydrogen' || options.modelId === 'gemini-3.5-flash-lite'
+              ? { thinkingLevel: 'MEDIUM' }
+              : {}),
+          },
+        };
+      }
 
       const res = await fetch(url, {
         method: 'POST',
@@ -138,24 +152,61 @@ export class GeminiProvider implements AIProvider {
         return;
       }
 
-      yield* readSseStream(res, (jsonText) => {
+      yield* readSseEventsMapped(res, (jsonText) => {
+        const events: StreamEvent[] = [];
         try {
           const parsed = JSON.parse(jsonText);
-          const candidates = parsed?.candidates;
-          const parts = candidates?.[0]?.content?.parts;
+          const parts = parsed?.candidates?.[0]?.content?.parts;
           if (Array.isArray(parts)) {
-            return parts.map((p: { text?: string }) => p.text ?? '').join('');
+            for (const p of parts as Array<{ thought?: boolean; text?: string }>) {
+              if (!p.text) continue;
+              events.push({ type: p.thought ? 'thought_delta' : 'delta', text: p.text });
+            }
           }
-          return '';
         } catch {
-          return '';
+          // Ignore malformed chunk
         }
+        return events;
       });
       yield { type: 'done' };
       return;
     }
 
-    // Web / Express server-side proxy using @google/genai SDK
+    // Web / Express server-side proxy using @google/genai SDK + interactive browser/file tools
+    const allKnownFiles = [
+      ...options.attachedFiles,
+      ...(options.savedFiles ?? []).filter(
+        (sf) => !options.attachedFiles.some((af) => af.id === sf.id)
+      ),
+    ];
+
+    const savedFilesContext = await Promise.all(
+      allKnownFiles.slice(0, 20).map(async (f) => {
+        let rawBase64: string | undefined;
+        const isAttached = options.attachedFiles.some((af) => af.id === f.id);
+        const shouldAttachBinary =
+          Boolean(f.rawBlob) &&
+          (isAttached || f.category === 'archive') &&
+          f.sizeBytes <= 14 * 1024 * 1024;
+        if (shouldAttachBinary && f.rawBlob) {
+          try {
+            rawBase64 = await blobToBase64(f.rawBlob);
+          } catch {
+            rawBase64 = undefined;
+          }
+        }
+        return {
+          id: f.id,
+          name: f.name,
+          extension: f.extension,
+          sizeBytes: f.sizeBytes,
+          extractedText: f.extractedText?.slice(0, 25_000),
+          archiveTree: f.archiveTree,
+          rawBase64,
+        };
+      })
+    );
+
     const res = await fetch('/api/ai/gemini/stream', {
       method: 'POST',
       headers: {
@@ -167,6 +218,9 @@ export class GeminiProvider implements AIProvider {
         contents: history,
         systemInstruction: fullSystemInstruction || undefined,
         useServerFallback: Boolean(options.useServerFallback),
+        includeThoughts: options.includeThoughts !== false,
+        enableTools: options.enableTools !== false,
+        savedFilesContext,
       }),
       signal: options.signal,
     });
@@ -227,9 +281,9 @@ export class GeminiProvider implements AIProvider {
   }
 }
 
-export async function* readSseStream(
+export async function* readSseEventsMapped(
   res: Response,
-  extractText: (dataPayload: string) => string
+  mapPayload: (dataPayload: string) => StreamEvent[]
 ): AsyncGenerator<StreamEvent, void, unknown> {
   const reader = res.body?.getReader();
   if (!reader) return;
@@ -248,12 +302,21 @@ export async function* readSseStream(
       if (!trimmed.startsWith('data:')) continue;
       const payload = trimmed.slice(5).trim();
       if (!payload || payload === '[DONE]') continue;
-      const text = extractText(payload);
-      if (text) {
-        yield { type: 'delta', text };
+      for (const evt of mapPayload(payload)) {
+        yield evt;
       }
     }
   }
+}
+
+export async function* readSseStream(
+  res: Response,
+  extractText: (dataPayload: string) => string
+): AsyncGenerator<StreamEvent, void, unknown> {
+  yield* readSseEventsMapped(res, (payload) => {
+    const text = extractText(payload);
+    return text ? [{ type: 'delta', text }] : [];
+  });
 }
 
 export async function* readServerSseEvents(res: Response): AsyncGenerator<StreamEvent, void, unknown> {

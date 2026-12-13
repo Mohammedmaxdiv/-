@@ -39,7 +39,9 @@ const CODE_EXTENSIONS = new Set([
 
 const DATA_EXTENSIONS = new Set(['json', 'xml', 'csv', 'tsv', 'yaml', 'yml', 'toml', 'xls', 'xlsx']);
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg']);
-const ARCHIVE_EXTENSIONS = new Set(['zip', 'tar', 'gz', 'tgz', '7z', 'rar']);
+const ARCHIVE_EXTENSIONS = new Set([
+  'zip', 'tar', 'gz', 'tgz', 'bz2', 'tbz2', 'xz', 'txz', '7z', 'rar', 'cab', 'iso', 'deb', 'arj', 'lzh',
+]);
 const DOCUMENT_EXTENSIONS = new Set(['pdf', 'doc', 'docx', 'txt', 'md', 'rtf', 'odt']);
 
 const EXTENSION_TO_LANGUAGE: Record<string, string> = {
@@ -108,6 +110,8 @@ const CONFIG_AND_DEPENDENCY_FILENAMES = new Set([
 export function getFileExtension(fileName: string): string {
   const lower = fileName.toLowerCase();
   if (lower.endsWith('.tar.gz')) return 'tgz';
+  if (lower.endsWith('.tar.bz2')) return 'tbz2';
+  if (lower.endsWith('.tar.xz')) return 'txz';
   const dotIdx = lower.lastIndexOf('.');
   if (dotIdx === -1 || dotIdx === lower.length - 1) {
     const base = lower.split('/').pop() ?? lower;
@@ -115,6 +119,16 @@ export function getFileExtension(fileName: string): string {
     return '';
   }
   return lower.slice(dotIdx + 1);
+}
+
+export async function blobToBase64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
 }
 
 export function classifyFile(extension: string, mimeType = ''): FileCategory {
@@ -484,6 +498,195 @@ async function gunzipWithLimit(buffer: ArrayBuffer, maxBytes: number): Promise<U
   return out;
 }
 
+async function bunzip2Buffer(buffer: ArrayBuffer): Promise<Uint8Array> {
+  const seekBzipMod = await import('seek-bzip');
+  const bzip = (seekBzipMod.default ?? seekBzipMod) as {
+    decode: (input: Uint8Array) => Uint8Array;
+  };
+  const decoded = bzip.decode(new Uint8Array(buffer));
+  if (decoded.byteLength > MAX_ARCHIVE_UNCOMPRESSED_BYTES) {
+    throw new Error('GZIP_BOMB_LIMIT_EXCEEDED');
+  }
+  return decoded instanceof Uint8Array ? decoded : new Uint8Array(decoded);
+}
+
+async function decompressXzBuffer(buffer: ArrayBuffer, maxBytes: number): Promise<Uint8Array> {
+  const xzMod = (await import('xz-decompress')) as unknown as {
+    XzReadableStream?: new (input: ReadableStream<Uint8Array>) => ReadableStream<Uint8Array>;
+    default?: {
+      XzReadableStream?: new (input: ReadableStream<Uint8Array>) => ReadableStream<Uint8Array>;
+    };
+  };
+  const XzStreamCtor = xzMod.XzReadableStream ?? xzMod.default?.XzReadableStream;
+  if (!XzStreamCtor) {
+    throw new Error('XZ decompressor unavailable.');
+  }
+  const inputStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array(buffer));
+      controller.close();
+    },
+  });
+  const reader = new XzStreamCtor(inputStream).getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error('GZIP_BOMB_LIMIT_EXCEEDED');
+      }
+      chunks.push(value);
+    }
+  }
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.byteLength;
+  }
+  return out;
+}
+
+function summarizeTarLikeBytes(
+  tarBytes: Uint8Array,
+  extension: string
+): {
+  tree?: FileTreeNode[];
+  analysis?: ProjectAnalysis;
+  extractedText: string;
+} {
+  const isTar =
+    extension === 'tar' ||
+    extension === 'tgz' ||
+    extension === 'tbz2' ||
+    extension === 'txz' ||
+    (tarBytes.length >= 265 &&
+      new TextDecoder().decode(tarBytes.subarray(257, 262)) === 'ustar');
+
+  if (!isTar) {
+    const text = new TextDecoder('utf-8', { fatal: false }).decode(tarBytes);
+    return { extractedText: text.slice(0, MAX_EXTRACTED_TEXT_CHARS) };
+  }
+
+  const { entries } = parseTarBuffer(tarBytes);
+  const tree = buildFileTree(entries);
+  const analysis = analyzeProjectPaths(entries);
+  const sections: string[] = [
+    `[Archive Summary]\nFiles: ${analysis.totalFiles}, Directories: ${analysis.totalDirs}\nPrimary Language: ${
+      analysis.primaryLanguage ?? 'Unknown'
+    }`,
+  ];
+  let extracted = 0;
+  for (const entry of entries) {
+    if (extracted >= 25 || entry.isDir || !entry.contentBytes) continue;
+    const ext = getFileExtension(entry.path);
+    if (TEXT_AND_CODE_EXTENSIONS.has(ext)) {
+      const decoded = new TextDecoder('utf-8', { fatal: false }).decode(entry.contentBytes);
+      sections.push(`\n--- FILE: ${entry.path} ---\n${decoded}`);
+      extracted++;
+    }
+  }
+
+  return {
+    tree,
+    analysis,
+    extractedText: sections.join('\n').slice(0, MAX_EXTRACTED_TEXT_CHARS),
+  };
+}
+
+async function inspectRarBuffer(buffer: ArrayBuffer): Promise<{
+  status: FileParseStatus;
+  message?: string;
+  tree: FileTreeNode[];
+  analysis: ProjectAnalysis;
+  extractedText: string;
+}> {
+  const { createExtractorFromData } = await import('node-unrar-js');
+  let wasmBinary: ArrayBuffer | undefined;
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    const wasmMod = (await import('node-unrar-js/esm/js/unrar.wasm?url')) as { default: string };
+    const res = await fetch(wasmMod.default);
+    wasmBinary = await res.arrayBuffer();
+  }
+  const extractor = await createExtractorFromData({
+    data: buffer,
+    ...(wasmBinary ? { wasmBinary } : {}),
+  });
+  const extracted = extractor.extract();
+  const entries: { path: string; isDir: boolean; sizeBytes: number; contentBytes?: Uint8Array }[] = [];
+  let totalUncompressed = 0;
+
+  for (const item of extracted.files) {
+    if (entries.length >= MAX_ARCHIVE_ENTRIES) {
+      return {
+        status: 'blocked_security',
+        message: `RAR rejected: exceeds ${MAX_ARCHIVE_ENTRIES} entries.`,
+        tree: [],
+        analysis: { detectedLanguages: [], configFiles: [], dependencyFiles: [], totalFiles: 0, totalDirs: 0 },
+        extractedText: '',
+      };
+    }
+    const name = item.fileHeader.name;
+    if (name.includes('..') || name.startsWith('/')) {
+      return {
+        status: 'blocked_security',
+        message: `RAR rejected: unsafe path traversal detected (${name}).`,
+        tree: [],
+        analysis: { detectedLanguages: [], configFiles: [], dependencyFiles: [], totalFiles: 0, totalDirs: 0 },
+        extractedText: '',
+      };
+    }
+    if (item.fileHeader.flags.directory) {
+      entries.push({ path: name, isDir: true, sizeBytes: 0 });
+      continue;
+    }
+    const bytes = item.extraction ? new Uint8Array(item.extraction) : new Uint8Array(0);
+    totalUncompressed += bytes.byteLength;
+    if (totalUncompressed > MAX_ARCHIVE_UNCOMPRESSED_BYTES) {
+      return {
+        status: 'blocked_security',
+        message: 'RAR rejected: uncompressed size exceeds 80 MB safety limit.',
+        tree: [],
+        analysis: { detectedLanguages: [], configFiles: [], dependencyFiles: [], totalFiles: 0, totalDirs: 0 },
+        extractedText: '',
+      };
+    }
+    entries.push({
+      path: name,
+      isDir: false,
+      sizeBytes: bytes.byteLength,
+      contentBytes: bytes,
+    });
+  }
+
+  const tree = buildFileTree(entries);
+  const analysis = analyzeProjectPaths(entries);
+  const sections: string[] = [
+    `[RAR Archive Summary]\nFiles: ${analysis.totalFiles}, Directories: ${analysis.totalDirs}\nPrimary Language: ${
+      analysis.primaryLanguage ?? 'Unknown'
+    }`,
+  ];
+  let extractedCount = 0;
+  for (const e of entries) {
+    if (extractedCount >= 25 || e.isDir || !e.contentBytes || e.contentBytes.byteLength > 60_000) continue;
+    const ext = getFileExtension(e.path);
+    if (TEXT_AND_CODE_EXTENSIONS.has(ext) && ext !== 'svg') {
+      sections.push(`\n--- FILE: ${e.path} ---\n${new TextDecoder('utf-8', { fatal: false }).decode(e.contentBytes)}`);
+      extractedCount++;
+    }
+  }
+  return {
+    status: 'parsed',
+    tree,
+    analysis,
+    extractedText: sections.join('\n').slice(0, MAX_EXTRACTED_TEXT_CHARS),
+  };
+}
+
 async function extractPdfText(buffer: ArrayBuffer): Promise<string> {
   const pdfjsLib = await import('pdfjs-dist');
   const workerModule = await import('pdfjs-dist/build/pdf.worker.min.mjs?url');
@@ -647,61 +850,84 @@ export async function parseImportedFile(file: File): Promise<StoredFile> {
       };
     }
 
-    // 8. TAR / GZ / TGZ
-    if (extension === 'tar' || extension === 'gz' || extension === 'tgz') {
+    // 8. TAR / GZ / TGZ / BZ2 / TBZ2 / XZ / TXZ
+    if (
+      extension === 'tar' ||
+      extension === 'gz' ||
+      extension === 'tgz' ||
+      extension === 'bz2' ||
+      extension === 'tbz2' ||
+      extension === 'xz' ||
+      extension === 'txz'
+    ) {
       const buffer = await file.arrayBuffer();
-      let tarBytes: Uint8Array;
+      let rawBytes: Uint8Array;
       if (extension === 'gz' || extension === 'tgz') {
-        tarBytes = await gunzipWithLimit(buffer, MAX_ARCHIVE_UNCOMPRESSED_BYTES);
+        rawBytes = await gunzipWithLimit(buffer, MAX_ARCHIVE_UNCOMPRESSED_BYTES);
+      } else if (extension === 'bz2' || extension === 'tbz2') {
+        rawBytes = await bunzip2Buffer(buffer);
+      } else if (extension === 'xz' || extension === 'txz') {
+        rawBytes = await decompressXzBuffer(buffer, MAX_ARCHIVE_UNCOMPRESSED_BYTES);
       } else {
-        tarBytes = new Uint8Array(buffer);
+        rawBytes = new Uint8Array(buffer);
       }
 
-      // Check if it looks like a USTAR tar archive or a single gzipped file
-      const isTar =
-        extension === 'tar' ||
-        extension === 'tgz' ||
-        (tarBytes.length >= 265 &&
-          new TextDecoder().decode(tarBytes.subarray(257, 262)) === 'ustar');
-
-      if (!isTar) {
-        const text = new TextDecoder('utf-8', { fatal: false }).decode(tarBytes);
-        return {
-          ...baseRecord,
-          parseStatus: 'parsed',
-          extractedText: text.slice(0, MAX_EXTRACTED_TEXT_CHARS),
-        };
-      }
-
-      const { entries } = parseTarBuffer(tarBytes);
-      const tree = buildFileTree(entries);
-      const analysis = analyzeProjectPaths(entries);
-      const sections: string[] = [
-        `[TAR Archive Summary]\nFiles: ${analysis.totalFiles}, Directories: ${analysis.totalDirs}\nPrimary Language: ${
-          analysis.primaryLanguage ?? 'Unknown'
-        }`,
-      ];
-      let extracted = 0;
-      for (const entry of entries) {
-        if (extracted >= 20 || entry.isDir || !entry.contentBytes) continue;
-        const ext = getFileExtension(entry.path);
-        if (TEXT_AND_CODE_EXTENSIONS.has(ext)) {
-          const decoded = new TextDecoder('utf-8', { fatal: false }).decode(entry.contentBytes);
-          sections.push(`\n--- FILE: ${entry.path} ---\n${decoded}`);
-          extracted++;
-        }
-      }
-
+      const summary = summarizeTarLikeBytes(rawBytes, extension);
       return {
         ...baseRecord,
         parseStatus: 'parsed',
-        archiveTree: tree,
-        projectAnalysis: analysis,
-        extractedText: sections.join('\n').slice(0, MAX_EXTRACTED_TEXT_CHARS),
+        archiveTree: summary.tree,
+        projectAnalysis: summary.analysis,
+        extractedText: summary.extractedText,
       };
     }
 
-    // 9. Plain text & code files
+    // 9. RAR Archive (in-browser WASM)
+    if (extension === 'rar') {
+      const buffer = await file.arrayBuffer();
+      const rarResult = await inspectRarBuffer(buffer);
+      return {
+        ...baseRecord,
+        parseStatus: rarResult.status,
+        parseMessage: rarResult.message,
+        archiveTree: rarResult.tree,
+        projectAnalysis: rarResult.analysis,
+        extractedText: rarResult.extractedText,
+      };
+    }
+
+    // 10. 7Z / CAB / ISO / DEB / ARJ / LZH via backend universal 7z-wasm endpoint when in web mode
+    if (
+      ['7z', 'cab', 'iso', 'deb', 'arj', 'lzh'].includes(extension) &&
+      typeof window !== 'undefined' &&
+      !('Capacitor' in window && (window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.())
+    ) {
+      const base64 = await blobToBase64(file);
+      const res = await fetch('/api/files/inspect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: file.name, base64 }),
+      });
+      if (res.ok) {
+        const inspected = (await res.json()) as {
+          status: FileParseStatus;
+          message?: string;
+          tree?: FileTreeNode[];
+          analysis?: ProjectAnalysis;
+          extractedText?: string;
+        };
+        return {
+          ...baseRecord,
+          parseStatus: inspected.status,
+          parseMessage: inspected.message,
+          archiveTree: inspected.tree,
+          projectAnalysis: inspected.analysis,
+          extractedText: inspected.extractedText,
+        };
+      }
+    }
+
+    // 11. Plain text & code files
     if (TEXT_AND_CODE_EXTENSIONS.has(extension) || file.type.startsWith('text/')) {
       const text = await file.text();
       const analysis =
@@ -716,11 +942,11 @@ export async function parseImportedFile(file: File): Promise<StoredFile> {
       };
     }
 
-    // 10. Explicitly unsupported binary formats (DOC, 7Z, RAR, or unknown binary)
+    // 12. Remaining binary formats stored safely in IndexedDB
     return {
       ...baseRecord,
       parseStatus: 'unsupported',
-      parseMessage: `Format .${extension || 'binary'} stored in IndexedDB. Native/binary extractor for .doc/.7z/.rar is not included in Phase 1.`,
+      parseMessage: `Format .${extension || 'binary'} stored safely in IndexedDB.`,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unknown parse error';
@@ -729,8 +955,86 @@ export async function parseImportedFile(file: File): Promise<StoredFile> {
       ...baseRecord,
       parseStatus: isSecurity ? 'blocked_security' : 'error',
       parseMessage: isSecurity
-        ? 'Archive rejected (Gzip Bomb guard): decompressed stream exceeded safety limit.'
+        ? 'Archive rejected (Compression Bomb guard): decompressed stream exceeded safety limit.'
         : msg,
     };
   }
+}
+
+export async function extractArchiveEntryAsFile(
+  storedFile: StoredFile,
+  entryPath: string
+): Promise<File | null> {
+  if (!storedFile.rawBlob) return null;
+  const cleanEntry = entryPath.replace(/^\/+/, '');
+  const outName = cleanEntry.split('/').pop() || 'extracted.bin';
+  const ext = getFileExtension(storedFile.name);
+
+  if (ext === 'zip' || ext === 'odt' || ext === 'docx' || ext === 'xlsx') {
+    const zip = await JSZip.loadAsync(await storedFile.rawBlob.arrayBuffer());
+    const entry = zip.file(cleanEntry);
+    if (!entry) return null;
+    const bytes = await entry.async('uint8array');
+    return new File([new Uint8Array(bytes).buffer], outName);
+  }
+
+  if (['tar', 'gz', 'tgz', 'bz2', 'tbz2', 'xz', 'txz'].includes(ext)) {
+    const buffer = await storedFile.rawBlob.arrayBuffer();
+    let rawBytes: Uint8Array;
+    if (ext === 'gz' || ext === 'tgz') {
+      rawBytes = await gunzipWithLimit(buffer, MAX_ARCHIVE_UNCOMPRESSED_BYTES);
+    } else if (ext === 'bz2' || ext === 'tbz2') {
+      rawBytes = await bunzip2Buffer(buffer);
+    } else if (ext === 'xz' || ext === 'txz') {
+      rawBytes = await decompressXzBuffer(buffer, MAX_ARCHIVE_UNCOMPRESSED_BYTES);
+    } else {
+      rawBytes = new Uint8Array(buffer);
+    }
+    const { entries } = parseTarBuffer(rawBytes);
+    const match =
+      entries.find((e) => !e.isDir && e.path === cleanEntry) ||
+      entries.find((e) => !e.isDir && e.path.endsWith(cleanEntry));
+    if (!match?.contentBytes) return null;
+    return new File([new Uint8Array(match.contentBytes).buffer], outName);
+  }
+
+  if (ext === 'rar') {
+    const { createExtractorFromData } = await import('node-unrar-js');
+    let wasmBinary: ArrayBuffer | undefined;
+    if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+      const wasmMod = (await import('node-unrar-js/esm/js/unrar.wasm?url')) as { default: string };
+      wasmBinary = await (await fetch(wasmMod.default)).arrayBuffer();
+    }
+    const extractor = await createExtractorFromData({
+      data: await storedFile.rawBlob.arrayBuffer(),
+      ...(wasmBinary ? { wasmBinary } : {}),
+    });
+    const res = extractor.extract({ files: [cleanEntry] });
+    for (const item of res.files) {
+      if (!item.fileHeader.flags.directory && item.extraction) {
+        return new File([new Uint8Array(item.extraction)], outName);
+      }
+    }
+    return null;
+  }
+
+  if (typeof window !== 'undefined') {
+    const base64 = await blobToBase64(storedFile.rawBlob);
+    const res = await fetch('/api/files/inspect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: storedFile.name, base64, entryPath: cleanEntry }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { ok?: boolean; base64?: string };
+      if (data.ok && data.base64) {
+        const bin = atob(data.base64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new File([bytes], outName);
+      }
+    }
+  }
+
+  return null;
 }

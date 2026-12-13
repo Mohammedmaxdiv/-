@@ -4,6 +4,15 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, type GenerateContentResponse } from '@google/genai';
+import {
+  AETHER_TOOLS_SYSTEM_GUIDANCE,
+  AETHER_TOOL_DECLARATIONS,
+  executeAetherTool,
+  formatToolHumanLabel,
+  type ClientFileContextItem,
+} from './server/aiTools.ts';
+import { createGeneratedFileBuffer, inspectArchiveOnServer } from './server/archiveService.ts';
+import { getServerArtifact, sanitizeArtifactFilename, storeServerArtifact } from './server/artifactStore.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -52,13 +61,157 @@ function writeSse(res: Response, payload: Record<string, unknown>) {
 
 export function createServerApp() {
   const app = express();
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '45mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
       geminiServerKeyAvailable: Boolean(process.env.GEMINI_API_KEY),
     });
+  });
+
+  app.get('/api/artifacts/:id', (req: Request, res: Response) => {
+    const artifact = getServerArtifact(String(req.params.id ?? ''));
+    if (!artifact) {
+      res.status(404).json({ error: 'Artifact not found or expired.' });
+      return;
+    }
+    const safeName = sanitizeArtifactFilename(artifact.name);
+    res.setHeader('Content-Type', artifact.mimeType || 'application/octet-stream');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${safeName.replace(/"/g, '_')}"; filename*=UTF-8''${encodeURIComponent(safeName)}`
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(artifact.buffer);
+  });
+
+  app.post('/api/files/inspect', async (req: Request, res: Response) => {
+    try {
+      const { filename, base64, entryPath } = req.body as {
+        filename?: string;
+        base64?: string;
+        entryPath?: string;
+      };
+      if (!filename || !base64) {
+        res.status(400).json({ status: 'error', message: 'filename and base64 are required.' });
+        return;
+      }
+      const buffer = Buffer.from(base64, 'base64');
+      const inspected = await inspectArchiveOnServer(buffer, filename);
+
+      if (entryPath) {
+        const cleanEntry = entryPath.replace(/^\/+/, '');
+        const match =
+          inspected.entries.find((e) => !e.isDir && e.path === cleanEntry) ||
+          inspected.entries.find((e) => !e.isDir && e.path.endsWith(cleanEntry));
+        if (!match || !match.buffer) {
+          res.status(404).json({ ok: false, error: `Entry "${entryPath}" not found.` });
+          return;
+        }
+        res.json({
+          ok: true,
+          entryPath: match.path,
+          sizeBytes: match.sizeBytes,
+          base64: match.buffer.toString('base64'),
+          textPreview: match.buffer.toString('utf8').slice(0, 60_000),
+        });
+        return;
+      }
+
+      res.json({
+        status: inspected.status,
+        message: inspected.message,
+        tree: inspected.tree,
+        analysis: inspected.analysis,
+        extractedText: inspected.extractedText,
+      });
+    } catch (err) {
+      res.status(500).json({
+        status: 'error',
+        message: err instanceof Error ? err.message : 'Inspection failed',
+      });
+    }
+  });
+
+  app.post('/api/files/extract-entry', async (req: Request, res: Response) => {
+    try {
+      const { filename, base64, entryPath } = req.body as {
+        filename?: string;
+        base64?: string;
+        entryPath?: string;
+      };
+      if (!filename || !base64 || !entryPath) {
+        res.status(400).json({ ok: false, error: 'filename, base64, and entryPath are required.' });
+        return;
+      }
+      const buffer = Buffer.from(base64, 'base64');
+      const inspected = await inspectArchiveOnServer(buffer, filename);
+      if (inspected.status !== 'parsed') {
+        res.status(400).json({ ok: false, error: inspected.message || 'Archive extraction failed.' });
+        return;
+      }
+      const cleanEntry = entryPath.replace(/^\/+/, '');
+      const match =
+        inspected.entries.find((e) => !e.isDir && e.path === cleanEntry) ||
+        inspected.entries.find((e) => !e.isDir && e.path.endsWith(cleanEntry));
+      if (!match || !match.buffer) {
+        res.status(404).json({ ok: false, error: `Entry "${entryPath}" not found.` });
+        return;
+      }
+      const outName = sanitizeArtifactFilename(match.path.split('/').pop() || 'extracted.bin');
+      const stored = storeServerArtifact({
+        name: outName,
+        buffer: match.buffer,
+        source: 'archive_extract',
+      });
+      const { buffer: _b, ...publicMeta } = stored;
+      res.json({ ok: true, artifact: publicMeta });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to extract entry.',
+      });
+    }
+  });
+
+  app.post('/api/files/create', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        filename?: string;
+        content?: string;
+        base64Content?: string;
+        format?: string;
+        title?: string;
+        archiveEntries?: { path: string; content?: string; base64Content?: string }[];
+      };
+      if (!body.filename) {
+        res.status(400).json({ ok: false, error: 'filename is required.' });
+        return;
+      }
+      const generated = await createGeneratedFileBuffer({
+        filename: body.filename,
+        content: body.content,
+        base64Content: body.base64Content,
+        format: body.format,
+        title: body.title,
+        archiveEntries: body.archiveEntries,
+      });
+      const stored = storeServerArtifact({
+        name: generated.filename,
+        buffer: generated.buffer,
+        mimeType: generated.mimeType,
+        source: 'ai_created',
+      });
+      const { buffer: _b, ...publicMeta } = stored;
+      res.json({ ok: true, artifact: publicMeta });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'File creation failed.',
+      });
+    }
   });
 
   app.post('/api/ai/gemini/test', async (req: Request, res: Response) => {
@@ -92,11 +245,22 @@ export function createServerApp() {
 
   app.post('/api/ai/gemini/stream', async (req: Request, res: Response) => {
     const headerKey = req.header('X-Provider-Api-Key')?.trim();
-    const { model, contents, systemInstruction, useServerFallback } = req.body as {
+    const {
+      model,
+      contents,
+      systemInstruction,
+      useServerFallback,
+      includeThoughts,
+      enableTools,
+      savedFilesContext,
+    } = req.body as {
       model?: string;
       contents?: unknown;
       systemInstruction?: string;
       useServerFallback?: boolean;
+      includeThoughts?: boolean;
+      enableTools?: boolean;
+      savedFilesContext?: ClientFileContextItem[];
     };
 
     const resolvedKey = headerKey || (useServerFallback ? process.env.GEMINI_API_KEY : undefined);
@@ -128,25 +292,141 @@ export function createServerApp() {
       });
 
       const targetModel = model || 'gemini-4-hydrogen';
+      const toolsEnabled = enableTools !== false;
+      const savedFiles = Array.isArray(savedFilesContext) ? savedFilesContext : [];
+
       const config: Record<string, unknown> = {};
-      if (systemInstruction) config.systemInstruction = systemInstruction;
-      if (targetModel === 'gemini-4-hydrogen') {
-        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      const combinedSystem = [systemInstruction, toolsEnabled ? AETHER_TOOLS_SYSTEM_GUIDANCE : '']
+        .filter(Boolean)
+        .join('\n\n');
+      if (combinedSystem) config.systemInstruction = combinedSystem;
+
+      if (toolsEnabled) {
+        config.tools = [{ functionDeclarations: AETHER_TOOL_DECLARATIONS }];
       }
 
-      const stream = await ai.models.generateContentStream({
-        model: targetModel,
-        contents: contents as Parameters<typeof ai.models.generateContentStream>[0]['contents'],
-        config: Object.keys(config).length > 0 ? config : undefined,
-      });
-
-      for await (const chunk of stream) {
-        if (abortController.signal.aborted) break;
-        const c = chunk as GenerateContentResponse;
-        if (c.text) {
-          writeSse(res, { type: 'delta', text: c.text });
+      if (targetModel.startsWith('gemini-4') || targetModel.startsWith('gemini-3')) {
+        const thinkingCfg: Record<string, unknown> = {
+          includeThoughts: includeThoughts !== false,
+        };
+        if (targetModel === 'gemini-4-hydrogen') {
+          thinkingCfg.thinkingLevel =
+            includeThoughts !== false ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW;
+        } else if (targetModel === 'gemini-3.5-flash-lite') {
+          thinkingCfg.thinkingLevel =
+            includeThoughts !== false ? ThinkingLevel.MEDIUM : ThinkingLevel.MINIMAL;
         }
+        config.thinkingConfig = thinkingCfg;
       }
+
+      const conversationContents = Array.isArray(contents) ? [...contents] : [contents];
+      const MAX_TOOL_ROUNDS = 10;
+
+      for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+        if (abortController.signal.aborted) break;
+
+        const stream = await ai.models.generateContentStream({
+          model: targetModel,
+          contents: conversationContents as Parameters<typeof ai.models.generateContentStream>[0]['contents'],
+          config: Object.keys(config).length > 0 ? config : undefined,
+        });
+
+        const turnModelParts: unknown[] = [];
+        const pendingCalls: Array<{ id?: string; name: string; args?: Record<string, unknown> }> = [];
+
+        for await (const chunk of stream) {
+          if (abortController.signal.aborted) break;
+          const c = chunk as GenerateContentResponse;
+          const parts = c.candidates?.[0]?.content?.parts;
+          if (Array.isArray(parts) && parts.length > 0) {
+            for (const part of parts) {
+              turnModelParts.push(part);
+              const fc = (part as { functionCall?: { id?: string; name?: string; args?: Record<string, unknown> } }).functionCall;
+              if (fc?.name) {
+                pendingCalls.push({
+                  id: fc.id,
+                  name: fc.name,
+                  args: (fc.args ?? {}) as Record<string, unknown>,
+                });
+                continue;
+              }
+              if (!part.text) continue;
+              const isThought = Boolean((part as { thought?: boolean }).thought);
+              writeSse(res, {
+                type: isThought ? 'thought_delta' : 'delta',
+                text: part.text,
+              });
+            }
+          } else if (c.text) {
+            writeSse(res, { type: 'delta', text: c.text });
+          }
+        }
+
+        if (abortController.signal.aborted || pendingCalls.length === 0 || !toolsEnabled) {
+          break;
+        }
+
+        // Execute all requested tool calls for this round and feed functionResponse back
+        const responseParts: unknown[] = [];
+        for (const call of pendingCalls) {
+          if (abortController.signal.aborted) break;
+          const callId = call.id || `${call.name}_${Date.now()}`;
+          const human = formatToolHumanLabel(call.name, call.args ?? {});
+          writeSse(res, {
+            type: 'tool_start',
+            toolCallId: callId,
+            toolName: call.name,
+            toolLabel: human.label,
+            toolDetail: human.detail,
+            toolStatus: 'running',
+          });
+
+          try {
+            const toolResult = await executeAetherTool({
+              name: call.name,
+              args: call.args ?? {},
+              savedFiles,
+              emitEvent: (evt) => writeSse(res, evt as unknown as Record<string, unknown>),
+            });
+            writeSse(res, {
+              type: 'tool_end',
+              toolCallId: callId,
+              toolName: call.name,
+              toolLabel: human.label,
+              toolDetail: human.detail,
+              toolStatus: 'completed',
+            });
+            responseParts.push({
+              functionResponse: {
+                id: call.id,
+                name: call.name,
+                response: toolResult,
+              },
+            });
+          } catch (toolErr) {
+            const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+            writeSse(res, {
+              type: 'tool_end',
+              toolCallId: callId,
+              toolName: call.name,
+              toolLabel: human.label,
+              toolDetail: errMsg,
+              toolStatus: 'error',
+            });
+            responseParts.push({
+              functionResponse: {
+                id: call.id,
+                name: call.name,
+                response: { ok: false, error: errMsg },
+              },
+            });
+          }
+        }
+
+        conversationContents.push({ role: 'model', parts: turnModelParts });
+        conversationContents.push({ role: 'user', parts: responseParts });
+      }
+
       if (!abortController.signal.aborted) {
         writeSse(res, { type: 'done' });
       }
@@ -260,9 +540,12 @@ export function createServerApp() {
             if (!payload || payload === '[DONE]') continue;
             try {
               const parsed = JSON.parse(payload);
-              const deltaText = parsed?.choices?.[0]?.delta?.content;
-              if (deltaText) {
-                writeSse(res, { type: 'delta', text: deltaText });
+              const deltaObj = parsed?.choices?.[0]?.delta;
+              if (deltaObj?.reasoning_content) {
+                writeSse(res, { type: 'thought_delta', text: deltaObj.reasoning_content });
+              }
+              if (deltaObj?.content) {
+                writeSse(res, { type: 'delta', text: deltaObj.content });
               }
             } catch {
               // Ignore partial JSON chunk

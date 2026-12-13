@@ -104,12 +104,16 @@ test('blocks ZIP bomb exceeding compression ratio / uncompressed limits', async 
   assert.match(result.message ?? '', /Zip Bomb/i);
 });
 
-test('accepts unsupported binary formats (.rar, .7z, .doc) honestly without crashing', async () => {
-  const rarFile = new File([new Uint8Array([0x52, 0x61, 0x72, 0x21])], 'archive.rar');
-  const parsed = await parseImportedFile(rarFile);
-  assert.equal(parsed.category, 'archive');
-  assert.equal(parsed.parseStatus, 'unsupported');
-  assert.match(parsed.parseMessage ?? '', /Phase 1/i);
+test('handles unsupported binary formats (.doc) and corrupted archives (.rar) safely without crashing', async () => {
+  const docFile = new File([new Uint8Array([0xd0, 0xcf, 0x11, 0xe0])], 'legacy.doc');
+  const parsedDoc = await parseImportedFile(docFile);
+  assert.equal(parsedDoc.category, 'document');
+  assert.equal(parsedDoc.parseStatus, 'unsupported');
+
+  const badRar = new File([new Uint8Array([0x52, 0x61, 0x72, 0x21])], 'broken.rar');
+  const parsedRar = await parseImportedFile(badRar);
+  assert.equal(parsedRar.category, 'archive');
+  assert.equal(parsedRar.parseStatus, 'error');
 });
 
 test('builds file tree and parses minimal TAR header entries', () => {

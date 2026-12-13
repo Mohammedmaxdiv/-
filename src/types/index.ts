@@ -42,11 +42,36 @@ export interface MessageAttachment {
   sizeBytes: number;
 }
 
+export interface ToolActivityItem {
+  id: string;
+  toolName: string;
+  label: string;
+  detail?: string;
+  status: 'running' | 'completed' | 'error';
+}
+
+export interface GeneratedArtifact {
+  id: string;
+  fileId?: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  format?: string;
+  source: 'ai_created' | 'web_download' | 'archive_extract';
+  sourceUrl?: string;
+  downloadUrl?: string;
+  createdAt: number;
+}
+
 export interface ChatMessage {
   id: string;
   conversationId: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
+  thinkingContent?: string;
+  thinkingDurationMs?: number;
+  toolActivities?: ToolActivityItem[];
+  generatedArtifacts?: GeneratedArtifact[];
   createdAt: number;
   providerId?: ProviderId;
   modelId?: string;
@@ -129,14 +154,29 @@ export interface AppSettings {
   defaultModelId: string;
   systemPrompt: string;
   streamingEnabled: boolean;
+  showThinkingProcess: boolean;
   autoSummarizeContext: boolean;
   contextThresholdRatio: number; // e.g. 0.78
   useServerGeminiFallback: boolean;
 }
 
 export interface StreamEvent {
-  type: 'delta' | 'done' | 'error' | 'key_rotated';
+  type:
+    | 'thought_delta'
+    | 'delta'
+    | 'tool_start'
+    | 'tool_end'
+    | 'artifact_created'
+    | 'done'
+    | 'error'
+    | 'key_rotated';
   text?: string;
+  toolCallId?: string;
+  toolName?: string;
+  toolLabel?: string;
+  toolDetail?: string;
+  toolStatus?: 'running' | 'completed' | 'error';
+  artifact?: GeneratedArtifact & { base64?: string };
   error?: string;
   errorCode?: 'QUOTA_EXCEEDED' | 'INVALID_KEY' | 'NETWORK' | 'BAD_REQUEST' | 'PROVIDER_ERROR' | 'ABORTED';
   rotatedFromKeyId?: string;

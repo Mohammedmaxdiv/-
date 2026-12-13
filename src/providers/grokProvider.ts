@@ -7,7 +7,7 @@ import {
   type KeyTestResult,
   type ProviderSendOptions,
 } from '@/src/providers/base';
-import { readServerSseEvents, readSseStream } from '@/src/providers/geminiProvider';
+import { readSseEventsMapped, readServerSseEvents } from '@/src/providers/geminiProvider';
 
 export const GROK_MODELS: ModelInfo[] = [
   {
@@ -138,13 +138,21 @@ export class GrokProvider implements AIProvider {
         return;
       }
 
-      yield* readSseStream(res, (payload) => {
+      yield* readSseEventsMapped(res, (payload) => {
+        const events: StreamEvent[] = [];
         try {
           const parsed = JSON.parse(payload);
-          return parsed?.choices?.[0]?.delta?.content ?? '';
+          const delta = parsed?.choices?.[0]?.delta;
+          if (delta?.reasoning_content) {
+            events.push({ type: 'thought_delta', text: delta.reasoning_content });
+          }
+          if (delta?.content) {
+            events.push({ type: 'delta', text: delta.content });
+          }
         } catch {
-          return '';
+          // Ignore malformed chunk
         }
+        return events;
       });
       yield { type: 'done' };
       return;

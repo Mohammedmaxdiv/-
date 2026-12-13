@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  Download,
   Eye,
   FileText,
   Folder,
@@ -19,9 +20,18 @@ import {
 import { useAppStore } from '@/src/stores/useAppStore';
 import type { FileTreeNode, StoredFile } from '@/src/types';
 import { pickFilesWithSafOrWeb } from '@/src/services/safBridge';
+import { triggerDeviceDownload } from '@/src/services/fileCreator';
 import { t } from '@/src/utils/i18n';
 
-function FileTreeBranch({ nodes, depth = 0 }: { nodes: FileTreeNode[]; depth?: number }) {
+function FileTreeBranch({
+  nodes,
+  depth = 0,
+  onExtractEntry,
+}: {
+  nodes: FileTreeNode[];
+  depth?: number;
+  onExtractEntry?: (entryPath: string) => void;
+}) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
 
   return (
@@ -57,11 +67,25 @@ function FileTreeBranch({ nodes, depth = 0 }: { nodes: FileTreeNode[]; depth?: n
                         : `${(node.sizeBytes / 1024).toFixed(1)} KB`}
                     </span>
                   )}
+                  {onExtractEntry && (
+                    <button
+                      type="button"
+                      onClick={() => onExtractEntry(node.path)}
+                      title="Extract & Download"
+                      className="rounded-md p-1 text-teal-700 hover:bg-teal-50 dark:text-teal-400 dark:hover:bg-teal-950/60"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </>
               )}
             </div>
             {isDir && isOpen && node.children && node.children.length > 0 && (
-              <FileTreeBranch nodes={node.children} depth={depth + 1} />
+              <FileTreeBranch
+                nodes={node.children}
+                depth={depth + 1}
+                onExtractEntry={onExtractEntry}
+              />
             )}
           </li>
         );
@@ -76,6 +100,7 @@ export function FilesPage() {
     files,
     draftAttachmentIds,
     importFiles,
+    extractArchiveEntryToLibrary,
     deleteStoredFile,
     addDraftAttachment,
     removeDraftAttachment,
@@ -151,7 +176,7 @@ export function FilesPage() {
             {isImporting ? '...' : t(lang, 'dropOrSelectFiles')}
           </p>
           <p className="mt-1 max-w-xl text-xs text-slate-500 dark:text-slate-400">
-            {t(lang, 'supportedFormatsHint')}
+            {t(lang, 'supportedFormatsHintAll')}
           </p>
           <p className="mt-1 text-[11px] text-slate-400 dark:text-slate-500">
             {t(lang, 'safNotice')}
@@ -226,6 +251,18 @@ export function FilesPage() {
                     </div>
 
                     <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {file.rawBlob && (
+                        <button
+                          type="button"
+                          onClick={() => triggerDeviceDownload(file.rawBlob!, file.name)}
+                          title={t(lang, 'downloadToDevice')}
+                          aria-label={t(lang, 'downloadToDevice')}
+                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={() => setInspectedFile(file)}
@@ -335,7 +372,16 @@ export function FilesPage() {
                     <h4 className="mb-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
                       {t(lang, 'archiveTree')}
                     </h4>
-                    <FileTreeBranch nodes={inspectedFile.archiveTree} />
+                    <FileTreeBranch
+                      nodes={inspectedFile.archiveTree}
+                      onExtractEntry={(entryPath) => {
+                        void extractArchiveEntryToLibrary(inspectedFile.id, entryPath).then((saved) => {
+                          if (saved?.rawBlob) {
+                            triggerDeviceDownload(saved.rawBlob, saved.name);
+                          }
+                        });
+                      }}
+                    />
                   </div>
                 )}
 

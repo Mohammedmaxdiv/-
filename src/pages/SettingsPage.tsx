@@ -136,6 +136,16 @@ export function SettingsPage() {
             </label>
 
             <label className="flex min-h-[40px] cursor-pointer items-center justify-between gap-3 text-sm text-slate-700 dark:text-slate-200">
+              <span>{t(lang, 'showThinkingLabel')}</span>
+              <input
+                type="checkbox"
+                checked={settings.showThinkingProcess}
+                onChange={(e) => void updateSettings({ showThinkingProcess: e.target.checked })}
+                className="h-4 w-4 accent-teal-700"
+              />
+            </label>
+
+            <label className="flex min-h-[40px] cursor-pointer items-center justify-between gap-3 text-sm text-slate-700 dark:text-slate-200">
               <span>{t(lang, 'autoSummarizeLabel')}</span>
               <input
                 type="checkbox"

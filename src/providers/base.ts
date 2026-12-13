@@ -11,9 +11,12 @@ export interface ProviderSendOptions {
   modelId: string;
   messages: ChatMessage[];
   attachedFiles: StoredFile[];
+  savedFiles?: StoredFile[];
   systemPrompt?: string;
   apiKey?: string;
   useServerFallback?: boolean;
+  includeThoughts?: boolean;
+  enableTools?: boolean;
   signal: AbortSignal;
 }
 

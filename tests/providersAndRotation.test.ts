@@ -190,7 +190,52 @@ test('streamWithKeyRotation unit logic: rotates on 429 QUOTA_EXCEEDED and refuse
     assert.deepEqual(attemptedKeysB, ['test-key-1']);
     assert.ok(!eventsB.includes('key_rotated'));
     assert.ok(eventsB.includes('error'));
+
+    // Case C: thought_delta events followed by delta events preserve order and forward includeThoughts
+    let forwardedIncludeThoughts: boolean | undefined;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const parsedBody = JSON.parse(String(init?.body ?? '{}')) as { includeThoughts?: boolean };
+      forwardedIncludeThoughts = parsedBody.includeThoughts;
+      return new Response(
+        [
+          'data: {"type":"thought_delta","text":"Thinking step 1... "}',
+          'data: {"type":"thought_delta","text":"Thinking step 2."}',
+          'data: {"type":"delta","text":"Final answer."}',
+          'data: {"type":"done"}',
+          '',
+        ].join('\n\n'),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }
+      );
+    }) as typeof fetch;
+
+    const eventsC: Array<{ type: string; text?: string }> = [];
+    for await (const ev of streamWithKeyRotation({
+      providerId: 'gemini',
+      modelId: 'gemini-4-hydrogen',
+      messages: [{ id: 'm1', conversationId: 'c1', role: 'user', content: 'Solve', createdAt: 1 }],
+      attachedFiles: [],
+      apiKeys: keys,
+      useServerGeminiFallback: false,
+      includeThoughts: true,
+      signal: new AbortController().signal,
+    })) {
+      eventsC.push({ type: ev.type, text: ev.text });
+    }
+    assert.equal(forwardedIncludeThoughts, true);
+    assert.deepEqual(
+      eventsC.filter((e) => e.type === 'thought_delta').map((e) => e.text),
+      ['Thinking step 1... ', 'Thinking step 2.']
+    );
+    assert.deepEqual(
+      eventsC.filter((e) => e.type === 'delta').map((e) => e.text),
+      ['Final answer.']
+    );
+    assert.ok(eventsC.some((e) => e.type === 'done'));
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
+

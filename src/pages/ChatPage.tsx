@@ -13,6 +13,9 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '@/src/stores/useAppStore';
 import { MarkdownMessage } from '@/src/components/MarkdownMessage';
+import { ThinkingBlock } from '@/src/components/ThinkingBlock';
+import { ToolActivityBlock } from '@/src/components/ToolActivityBlock';
+import { ArtifactDownloadCard } from '@/src/components/ArtifactDownloadCard';
 import { pickFilesWithSafOrWeb } from '@/src/services/safBridge';
 import { getModelById } from '@/src/providers/orchestrator';
 import { t } from '@/src/utils/i18n';
@@ -189,15 +192,36 @@ export function ChatPage() {
                         : ''
                     }`}
                   >
+                    {!msg.isError && (settings.showThinkingProcess || msg.thinkingContent) && (
+                      <ThinkingBlock
+                        thinkingContent={msg.thinkingContent}
+                        thinkingDurationMs={msg.thinkingDurationMs}
+                        isCurrentlyThinking={isGenerating && isLastAssistant}
+                        hasAnswerStarted={Boolean(msg.content)}
+                      />
+                    )}
+
+                    {!msg.isError && msg.toolActivities && msg.toolActivities.length > 0 && (
+                      <ToolActivityBlock
+                        activities={msg.toolActivities}
+                        isStreaming={isGenerating && isLastAssistant}
+                      />
+                    )}
+
                     {msg.content ? (
                       <MarkdownMessage content={msg.content} />
                     ) : (
                       isGenerating &&
-                      isLastAssistant && (
+                      isLastAssistant &&
+                      !settings.showThinkingProcess && (
                         <div className="flex items-center gap-2 py-2 text-sm text-slate-500 dark:text-slate-400">
                           <span className="inline-block h-4 w-1.5 animate-pulse bg-teal-600 dark:bg-teal-400" />
                         </div>
                       )
+                    )}
+
+                    {!msg.isError && msg.generatedArtifacts && msg.generatedArtifacts.length > 0 && (
+                      <ArtifactDownloadCard artifacts={msg.generatedArtifacts} />
                     )}
                   </div>
 

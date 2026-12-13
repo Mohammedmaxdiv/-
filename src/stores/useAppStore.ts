@@ -7,9 +7,11 @@ import type {
   AppTheme,
   ChatMessage,
   Conversation,
+  GeneratedArtifact,
   KeyStatus,
   ProviderId,
   StoredFile,
+  ToolActivityItem,
 } from '@/src/types';
 import { dbStorage } from '@/src/storage/indexedDb';
 import { maskApiKey, secureKeyStorage } from '@/src/storage/secureStorage';
@@ -25,7 +27,7 @@ import {
   estimateMessagesTokens,
   estimateTokens,
 } from '@/src/utils/tokens';
-import { parseImportedFile } from '@/src/services/fileParser';
+import { extractArchiveEntryAsFile, parseImportedFile } from '@/src/services/fileParser';
 
 const DEFAULT_SETTINGS: AppSettings = {
   language: 'ar',
@@ -34,6 +36,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   defaultModelId: 'gemini-4-hydrogen',
   systemPrompt: '',
   streamingEnabled: true,
+  showThinkingProcess: true,
   autoSummarizeContext: true,
   contextThresholdRatio: 0.78,
   useServerGeminiFallback: true,
@@ -82,6 +85,7 @@ interface AppState {
   removeDraftAttachment: (fileId: string) => void;
   clearDraftAttachments: () => void;
   importFiles: (rawFiles: File[]) => Promise<StoredFile[]>;
+  extractArchiveEntryToLibrary: (fileId: string, entryPath: string) => Promise<StoredFile | null>;
   deleteStoredFile: (fileId: string) => Promise<void>;
   clearAllFiles: () => Promise<void>;
 
@@ -324,6 +328,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     const allFiles = await dbStorage.listFiles();
     set({ files: allFiles });
     return parsed;
+  },
+
+  async extractArchiveEntryToLibrary(fileId, entryPath) {
+    const sourceFile = get().files.find((f) => f.id === fileId);
+    if (!sourceFile) return null;
+    const extractedFile = await extractArchiveEntryAsFile(sourceFile, entryPath);
+    if (!extractedFile) return null;
+    const [saved] = await get().importFiles([extractedFile]);
+    return saved ?? null;
   },
 
   async deleteStoredFile(fileId) {
@@ -596,7 +609,25 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
   });
 
   let accumulated = '';
+  let accumulatedThoughts = '';
+  let thinkingDurationMs: number | undefined;
+  let toolActivities: ToolActivityItem[] = [];
+  let generatedArtifacts: GeneratedArtifact[] = [];
+  const pendingArtifactSaves: Promise<void>[] = [];
+  const streamStartedAt = Date.now();
   let usedKeyId: string | undefined;
+
+  const updateLiveMessage = (patch: Partial<ChatMessage>) => {
+    const currentList = useAppStore.getState().messagesByConversation[conversationId] ?? [];
+    useAppStore.setState({
+      messagesByConversation: {
+        ...useAppStore.getState().messagesByConversation,
+        [conversationId]: currentList.map((m) =>
+          m.id === assistantMsgId ? { ...m, ...patch } : m
+        ),
+      },
+    });
+  };
 
   const handleKeyStatus = (keyId: string, status: KeyStatus, errorMessage?: string) => {
     const nextKeys = useAppStore.getState().apiKeys.map((k) =>
@@ -619,9 +650,12 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
       modelId: conv.modelId,
       messages: contextMessages,
       attachedFiles,
+      savedFiles: useAppStore.getState().files,
       systemPrompt: useAppStore.getState().settings.systemPrompt,
       apiKeys: useAppStore.getState().apiKeys,
       useServerGeminiFallback: useAppStore.getState().settings.useServerGeminiFallback,
+      includeThoughts: useAppStore.getState().settings.showThinkingProcess,
+      enableTools: true,
       signal: controller.signal,
       onKeyStatusChange: handleKeyStatus,
     })) {
@@ -633,28 +667,94 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
               ? 'تم تدوير مفتاح API تلقائياً بعد نفاد حصة المفتاح السابق.'
               : 'Automatically rotated API key after quota limit on previous key.',
         });
+      } else if (event.type === 'thought_delta' && event.text) {
+        accumulatedThoughts += event.text;
+        thinkingDurationMs = Date.now() - streamStartedAt;
+        usedKeyId = event.usedKeyId ?? usedKeyId;
+        updateLiveMessage({
+          thinkingContent: accumulatedThoughts,
+          thinkingDurationMs,
+          usedKeyId,
+        });
+      } else if (event.type === 'tool_start' && event.toolCallId) {
+        toolActivities = [
+          ...toolActivities,
+          {
+            id: event.toolCallId,
+            toolName: event.toolName || 'tool',
+            label: event.toolLabel || event.toolName || 'Tool',
+            detail: event.toolDetail,
+            status: 'running',
+          },
+        ];
+        updateLiveMessage({ toolActivities });
+      } else if (event.type === 'tool_end' && event.toolCallId) {
+        toolActivities = toolActivities.map((item) =>
+          item.id === event.toolCallId
+            ? {
+                ...item,
+                status: event.toolStatus === 'error' ? 'error' : 'completed',
+                detail: event.toolDetail ?? item.detail,
+              }
+            : item
+        );
+        updateLiveMessage({ toolActivities });
+      } else if (event.type === 'artifact_created' && event.artifact) {
+        const incoming = event.artifact;
+        generatedArtifacts = [...generatedArtifacts, incoming];
+        updateLiveMessage({ generatedArtifacts });
+
+        if (incoming.downloadUrl) {
+          const savePromise = (async () => {
+            try {
+              const dlRes = await fetch(incoming.downloadUrl!);
+              if (!dlRes.ok) return;
+              const blob = await dlRes.blob();
+              const fileObj = new File([blob], incoming.name, {
+                type: incoming.mimeType || blob.type || 'application/octet-stream',
+              });
+              const [saved] = await useAppStore.getState().importFiles([fileObj]);
+              if (saved) {
+                generatedArtifacts = generatedArtifacts.map((a) =>
+                  a.id === incoming.id ? { ...a, fileId: saved.id } : a
+                );
+                updateLiveMessage({ generatedArtifacts });
+              }
+            } catch {
+              // Keep direct downloadUrl if IndexedDB hydration fails
+            }
+          })();
+          pendingArtifactSaves.push(savePromise);
+        }
       } else if (event.type === 'delta' && event.text) {
+        if (accumulated === '' && accumulatedThoughts && thinkingDurationMs === undefined) {
+          thinkingDurationMs = Date.now() - streamStartedAt;
+        }
         accumulated += event.text;
         usedKeyId = event.usedKeyId ?? usedKeyId;
-        const currentList = useAppStore.getState().messagesByConversation[conversationId] ?? [];
-        useAppStore.setState({
-          messagesByConversation: {
-            ...useAppStore.getState().messagesByConversation,
-            [conversationId]: currentList.map((m) =>
-              m.id === assistantMsgId ? { ...m, content: accumulated, usedKeyId } : m
-            ),
-          },
+        updateLiveMessage({
+          content: accumulated,
+          thinkingContent: accumulatedThoughts || undefined,
+          thinkingDurationMs,
+          toolActivities: toolActivities.length > 0 ? toolActivities : undefined,
+          generatedArtifacts: generatedArtifacts.length > 0 ? generatedArtifacts : undefined,
+          usedKeyId,
         });
       } else if (event.type === 'error') {
-        const currentList = useAppStore.getState().messagesByConversation[conversationId] ?? [];
+        await Promise.allSettled(pendingArtifactSaves);
         const errMsg: ChatMessage = {
           ...assistantMsg,
           content: accumulated ? `${accumulated}\n\n[${event.error}]` : event.error || 'Provider error',
+          thinkingContent: accumulatedThoughts || undefined,
+          thinkingDurationMs,
+          toolActivities: toolActivities.length > 0 ? toolActivities : undefined,
+          generatedArtifacts: generatedArtifacts.length > 0 ? generatedArtifacts : undefined,
           isError: !accumulated,
           errorCode: event.errorCode,
           usedKeyId,
         };
         await dbStorage.saveMessage(errMsg);
+        const currentList = useAppStore.getState().messagesByConversation[conversationId] ?? [];
         useAppStore.setState({
           isGenerating: false,
           abortController: null,
@@ -667,13 +767,23 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
       }
     }
 
+    await Promise.allSettled(pendingArtifactSaves);
+
     const finalMsg: ChatMessage = {
       ...assistantMsg,
       content: accumulated,
+      thinkingContent: accumulatedThoughts || undefined,
+      thinkingDurationMs,
+      toolActivities: toolActivities.length > 0 ? toolActivities : undefined,
+      generatedArtifacts: generatedArtifacts.length > 0 ? generatedArtifacts : undefined,
       usedKeyId,
       tokenEstimate: estimateTokens(accumulated),
     };
     await dbStorage.saveMessage(finalMsg);
+    updateLiveMessage({
+      toolActivities: finalMsg.toolActivities,
+      generatedArtifacts: finalMsg.generatedArtifacts,
+    });
 
     const latestConv = useAppStore.getState().conversations.find((c) => c.id === conversationId);
     if (latestConv) {
