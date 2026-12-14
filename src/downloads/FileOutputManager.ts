@@ -1,5 +1,5 @@
 import type { GeneratedArtifact, StoredFile } from '@/src/types';
-import { triggerDeviceDownload } from '@/src/services/fileCreator';
+import { saveFileToAndroidDeviceOrWeb } from '@/src/services/androidStorageBridge';
 
 export interface VerifiedFileAvailability {
   available: boolean;
@@ -32,19 +32,19 @@ export class FileOutputManager {
     artifact: GeneratedArtifact,
     savedFile?: StoredFile
   ): Promise<void> {
+    let blob: Blob;
     if (savedFile?.rawBlob) {
-      triggerDeviceDownload(savedFile.rawBlob, artifact.name);
-      return;
-    }
-    if (!artifact.downloadUrl) {
+      blob = savedFile.rawBlob;
+    } else if (artifact.downloadUrl) {
+      const res = await fetch(artifact.downloadUrl);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      blob = await res.blob();
+    } else {
       throw new Error('File source unavailable');
     }
-    const res = await fetch(artifact.downloadUrl);
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
-    }
-    const blob = await res.blob();
-    triggerDeviceDownload(blob, artifact.name);
+    await saveFileToAndroidDeviceOrWeb(blob, artifact.name);
   }
 
   async loadPreviewContent(

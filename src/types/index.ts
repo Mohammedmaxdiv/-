@@ -2,7 +2,7 @@ import type { InteractiveBlock } from '@/src/interactive/schemas/protocol';
 
 export type ProviderId = 'gemini' | 'grok' | 'local';
 
-export type AppPage = 'chat' | 'chats' | 'multi-device' | 'tasks' | 'api-keys' | 'files' | 'settings';
+export type AppPage = 'chat' | 'chats' | 'github' | 'multi-device' | 'tasks' | 'api-keys' | 'files' | 'settings';
 
 export type AppLanguage = 'ar' | 'en';
 export type AppTheme = 'light' | 'dark';
