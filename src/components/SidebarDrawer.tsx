@@ -1,4 +1,5 @@
 import {
+  Activity,
   Cpu,
   FolderOpen,
   KeyRound,
@@ -29,6 +30,7 @@ export function SidebarDrawer() {
 
   const navItems: { id: AppPage; label: string; icon: typeof MessageSquare }[] = [
     { id: 'chats', label: t(lang, 'chats'), icon: MessageSquare },
+    { id: 'tasks', label: t(lang, 'tasksMonitor'), icon: Activity },
     { id: 'multi-device', label: t(lang, 'multiDevice'), icon: Cpu },
     { id: 'api-keys', label: t(lang, 'apiKeys'), icon: KeyRound },
     { id: 'files', label: t(lang, 'files'), icon: FolderOpen },

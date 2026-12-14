@@ -11,6 +11,28 @@ import { blobToBase64 } from '@/src/services/fileParser';
 
 export const GEMINI_MODELS: ModelInfo[] = [
   {
+    id: 'gemini-2.5-pro',
+    providerId: 'gemini',
+    name: 'Gemini 2.5 Pro',
+    contextWindowTokens: 2_000_000,
+    supportsStreaming: true,
+    supportsVision: true,
+    phaseAvailable: true,
+    descriptionAr: 'يحترف: هندسة البرمجيات المعقدة، البرمجة الخوارزمية المتقدمة، وتحليل الأكواد والأنظمة الضخمة',
+    descriptionEn: 'Expert in complex software engineering, advanced algorithms, and large system analysis',
+  },
+  {
+    id: 'gemini-2.5-flash',
+    providerId: 'gemini',
+    name: 'Gemini 2.5 Flash',
+    contextWindowTokens: 1_000_000,
+    supportsStreaming: true,
+    supportsVision: true,
+    phaseAvailable: true,
+    descriptionAr: 'يحترف: تطوير الويب، كتابة واجهة المستخدم، وتصحيح الأخطاء (Debugging) الفوري',
+    descriptionEn: 'Expert in web development, UI coding, and rapid debugging',
+  },
+  {
     id: 'gemini-4-hydrogen',
     providerId: 'gemini',
     name: 'Gemini 4 Hydrogen',
@@ -18,8 +40,8 @@ export const GEMINI_MODELS: ModelInfo[] = [
     supportsStreaming: true,
     supportsVision: true,
     phaseAvailable: true,
-    descriptionAr: 'سريع ومتوازن للمحادثات اليومية والملفات',
-    descriptionEn: 'Fast & balanced for daily chat and document analysis',
+    descriptionAr: 'يحترف: الدردشة العامة، المحادثات السريعة، وتحليل الملفات والمستندات',
+    descriptionEn: 'Expert in general chat, rapid conversation, and document analysis',
   },
   {
     id: 'gemini-4-neon',
@@ -29,19 +51,8 @@ export const GEMINI_MODELS: ModelInfo[] = [
     supportsStreaming: true,
     supportsVision: true,
     phaseAvailable: true,
-    descriptionAr: 'استدلال متقدم والبرمجة المعقدة',
-    descriptionEn: 'Advanced reasoning, STEM, and complex coding',
-  },
-  {
-    id: 'gemini-4-carbon',
-    providerId: 'gemini',
-    name: 'Gemini 4 Carbon',
-    contextWindowTokens: 1_000_000,
-    supportsStreaming: true,
-    supportsVision: true,
-    phaseAvailable: true,
-    descriptionAr: 'عمق تحليلي فائق للهندسة المعمارية والتدقيق',
-    descriptionEn: 'Deep analytical reasoning & architecture auditing',
+    descriptionAr: 'يحترف: الاستدلال المتقدم، الرياضيات، والحلول البرمجية المعقدة',
+    descriptionEn: 'Expert in advanced reasoning, mathematics, and complex coding',
   },
   {
     id: 'gemini-3.5-flash-lite',
@@ -51,8 +62,8 @@ export const GEMINI_MODELS: ModelInfo[] = [
     supportsStreaming: true,
     supportsVision: true,
     phaseAvailable: true,
-    descriptionAr: 'خفيف الوزن واقتصادي للاستجابات الفورية',
-    descriptionEn: 'Lightweight & economical for rapid responses',
+    descriptionAr: 'يحترف: السرعة القصوى، الاستجابات الفورية، والمهام الخفيفة',
+    descriptionEn: 'Expert in maximum speed, instant responses, and light tasks',
   },
 ];
 

@@ -28,6 +28,10 @@ import {
   estimateTokens,
 } from '@/src/utils/tokens';
 import { extractArchiveEntryAsFile, parseImportedFile } from '@/src/services/fileParser';
+import { liveClusterClient } from '@/src/realtime/LiveStateManager';
+import { taskManager } from '@/src/tasks/TaskManager';
+import { formatUserErrorMessage } from '@/src/utils/errorTranslator';
+import { extractUiBlocksFromMarkdown } from '@/src/interactive/schemas/protocol';
 
 const DEFAULT_SETTINGS: AppSettings = {
   language: 'ar',
@@ -180,6 +184,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       apiKeys,
       serverHasGeminiKey,
     });
+
+    // Auto-connect to local cluster hub in background
+    try {
+      liveClusterClient.connect();
+    } catch {
+      // Ignore background WS initialization error
+    }
   },
 
   setActivePage(page) {
@@ -319,23 +330,63 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   async importFiles(rawFiles) {
+    if (rawFiles.length === 0) return [];
+    const lang = get().settings.language;
+    const task = taskManager.createTask({
+      kind: 'file_analysis',
+      name:
+        lang === 'ar'
+          ? `استيراد وفحص ${rawFiles.length} ملفات`
+          : `Import & inspect ${rawFiles.length} file(s)`,
+      cancellable: false,
+    });
+
     const parsed: StoredFile[] = [];
-    for (const file of rawFiles) {
+    for (let i = 0; i < rawFiles.length; i++) {
+      const file = rawFiles[i];
+      taskManager.setProgress(
+        task.taskId,
+        Math.round(((i + 1) / rawFiles.length) * 100),
+        file.name
+      );
       const record = await parseImportedFile(file);
       await dbStorage.saveFile(record);
       parsed.push(record);
     }
     const allFiles = await dbStorage.listFiles();
     set({ files: allFiles });
+    taskManager.completeTask(
+      task.taskId,
+      lang === 'ar'
+        ? `اكتمل استيراد ${parsed.length} ملفات بنجاح.`
+        : `Successfully imported ${parsed.length} file(s).`
+    );
     return parsed;
   },
 
   async extractArchiveEntryToLibrary(fileId, entryPath) {
     const sourceFile = get().files.find((f) => f.id === fileId);
     if (!sourceFile) return null;
+    const lang = get().settings.language;
+    const task = taskManager.createTask({
+      kind: 'archive_extract',
+      name:
+        lang === 'ar'
+          ? `استخراج ملف من الأرشيف: ${entryPath}`
+          : `Extract archive entry: ${entryPath}`,
+      cancellable: false,
+    });
+
     const extractedFile = await extractArchiveEntryAsFile(sourceFile, entryPath);
-    if (!extractedFile) return null;
+    if (!extractedFile) {
+      taskManager.failTask(
+        task.taskId,
+        lang === 'ar' ? 'تعذر استخراج الملف من الأرشيف.' : 'Failed to extract archive entry.'
+      );
+      return null;
+    }
     const [saved] = await get().importFiles([extractedFile]);
+    taskManager.completeTask(task.taskId);
     return saved ?? null;
   },
 
@@ -585,8 +636,28 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
 
   const msgs = state.messagesByConversation[conversationId] ?? [];
   const contextMessages = buildContextMessages(msgs, conv.contextSummary, conv.summarizedUpToIndex);
+  const lang = state.settings.language;
 
   const assistantMsgId = crypto.randomUUID();
+  const controller = new AbortController();
+
+  const task = taskManager.createTask({
+    kind: 'api_request',
+    name:
+      lang === 'ar'
+        ? `توليد الرد بالذكاء الاصطناعي (${conv.modelId})`
+        : `AI Generation (${conv.modelId})`,
+    conversationId,
+    messageId: assistantMsgId,
+    cancellable: true,
+    onCancel: () => {
+      controller.abort();
+    },
+    onRetry: () => {
+      void useAppStore.getState().regenerateLastResponse();
+    },
+  });
+
   const assistantMsg: ChatMessage = {
     id: assistantMsgId,
     conversationId,
@@ -595,9 +666,9 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
     createdAt: Date.now(),
     providerId: conv.providerId,
     modelId: conv.modelId,
+    taskId: task.taskId,
   };
 
-  const controller = new AbortController();
   useAppStore.setState({
     isGenerating: true,
     abortController: controller,
@@ -613,6 +684,7 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
   let thinkingDurationMs: number | undefined;
   let toolActivities: ToolActivityItem[] = [];
   let generatedArtifacts: GeneratedArtifact[] = [];
+  let liveUiBlocks: any[] | undefined = undefined;
   const pendingArtifactSaves: Promise<void>[] = [];
   const streamStartedAt = Date.now();
   let usedKeyId: string | undefined;
@@ -660,11 +732,11 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
       onKeyStatusChange: handleKeyStatus,
     })) {
       if (event.type === 'key_rotated') {
-        const lang = useAppStore.getState().settings.language;
+        const curLang = useAppStore.getState().settings.language;
         useAppStore.setState({
           statusBanner:
-            lang === 'ar'
-              ? 'تم تدوير مفتاح API تلقائياً بعد نفاد حصة المفتاح السابق.'
+            curLang === 'ar'
+              ? 'تم تدوير مفتاح API تلقائياً بعد بلوغ حد الحصة للمفتاح السابق.'
               : 'Automatically rotated API key after quota limit on previous key.',
         });
       } else if (event.type === 'thought_delta' && event.text) {
@@ -732,26 +804,44 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
         }
         accumulated += event.text;
         usedKeyId = event.usedKeyId ?? usedKeyId;
+
+        const { parsedBlocks } = extractUiBlocksFromMarkdown(accumulated);
+        liveUiBlocks = parsedBlocks.length > 0 ? parsedBlocks : undefined;
+
+        taskManager.setProgress(
+          task.taskId,
+          Math.min(95, Math.max(10, Math.floor(accumulated.length / 25))),
+          lang === 'ar' ? 'جارٍ تدفق الرد...' : 'Streaming response...'
+        );
+
         updateLiveMessage({
           content: accumulated,
           thinkingContent: accumulatedThoughts || undefined,
           thinkingDurationMs,
           toolActivities: toolActivities.length > 0 ? toolActivities : undefined,
           generatedArtifacts: generatedArtifacts.length > 0 ? generatedArtifacts : undefined,
+          uiBlocks: liveUiBlocks,
           usedKeyId,
         });
       } else if (event.type === 'error') {
         await Promise.allSettled(pendingArtifactSaves);
+        const curLang = useAppStore.getState().settings.language;
+        const friendlyError = formatUserErrorMessage(event.error, curLang, event.errorCode);
+        taskManager.failTask(task.taskId, friendlyError);
+
+        const { parsedBlocks } = extractUiBlocksFromMarkdown(accumulated);
         const errMsg: ChatMessage = {
           ...assistantMsg,
-          content: accumulated ? `${accumulated}\n\n[${event.error}]` : event.error || 'Provider error',
+          content: accumulated ? `${accumulated}\n\n⚠️ ${friendlyError}` : friendlyError,
           thinkingContent: accumulatedThoughts || undefined,
           thinkingDurationMs,
           toolActivities: toolActivities.length > 0 ? toolActivities : undefined,
           generatedArtifacts: generatedArtifacts.length > 0 ? generatedArtifacts : undefined,
+          uiBlocks: parsedBlocks.length > 0 ? parsedBlocks : liveUiBlocks,
           isError: !accumulated,
           errorCode: event.errorCode,
           usedKeyId,
+          taskId: task.taskId,
         };
         await dbStorage.saveMessage(errMsg);
         const currentList = useAppStore.getState().messagesByConversation[conversationId] ?? [];
@@ -769,6 +859,13 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
 
     await Promise.allSettled(pendingArtifactSaves);
 
+    const curLang = useAppStore.getState().settings.language;
+    taskManager.completeTask(
+      task.taskId,
+      curLang === 'ar' ? 'اكتمل توليد الرد بنجاح.' : 'Response generated successfully.'
+    );
+
+    const { parsedBlocks } = extractUiBlocksFromMarkdown(accumulated);
     const finalMsg: ChatMessage = {
       ...assistantMsg,
       content: accumulated,
@@ -776,13 +873,16 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
       thinkingDurationMs,
       toolActivities: toolActivities.length > 0 ? toolActivities : undefined,
       generatedArtifacts: generatedArtifacts.length > 0 ? generatedArtifacts : undefined,
+      uiBlocks: parsedBlocks.length > 0 ? parsedBlocks : liveUiBlocks,
       usedKeyId,
       tokenEstimate: estimateTokens(accumulated),
+      taskId: task.taskId,
     };
     await dbStorage.saveMessage(finalMsg);
     updateLiveMessage({
       toolActivities: finalMsg.toolActivities,
       generatedArtifacts: finalMsg.generatedArtifacts,
+      uiBlocks: finalMsg.uiBlocks,
     });
 
     const latestConv = useAppStore.getState().conversations.find((c) => c.id === conversationId);
@@ -804,8 +904,16 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
     const isAbort = err instanceof DOMException && err.name === 'AbortError';
     const currentList = useAppStore.getState().messagesByConversation[conversationId] ?? [];
     if (isAbort) {
+      void taskManager.cancelTask(task.taskId);
       if (accumulated.trim()) {
-        const partialMsg: ChatMessage = { ...assistantMsg, content: accumulated, usedKeyId };
+        const { parsedBlocks } = extractUiBlocksFromMarkdown(accumulated);
+        const partialMsg: ChatMessage = {
+          ...assistantMsg,
+          content: accumulated,
+          uiBlocks: parsedBlocks.length > 0 ? parsedBlocks : liveUiBlocks,
+          usedKeyId,
+          taskId: task.taskId,
+        };
         await dbStorage.saveMessage(partialMsg);
       } else {
         const filtered = currentList.filter((m) => m.id !== assistantMsgId);
@@ -817,11 +925,16 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
         });
       }
     } else {
+      const curLang = useAppStore.getState().settings.language;
+      const friendlyError = formatUserErrorMessage(err, curLang, 'NETWORK');
+      taskManager.failTask(task.taskId, friendlyError);
+
       const errMsg: ChatMessage = {
         ...assistantMsg,
-        content: err instanceof Error ? err.message : 'Unexpected streaming error',
+        content: friendlyError,
         isError: true,
         errorCode: 'NETWORK',
+        taskId: task.taskId,
       };
       await dbStorage.saveMessage(errMsg);
       useAppStore.setState({
@@ -835,3 +948,4 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
     useAppStore.setState({ isGenerating: false, abortController: null });
   }
 }
+

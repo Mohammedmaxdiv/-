@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUp,
   Check,
   Copy,
@@ -15,7 +16,12 @@ import { useAppStore } from '@/src/stores/useAppStore';
 import { MarkdownMessage } from '@/src/components/MarkdownMessage';
 import { ThinkingBlock } from '@/src/components/ThinkingBlock';
 import { ToolActivityBlock } from '@/src/components/ToolActivityBlock';
-import { ArtifactDownloadCard } from '@/src/components/ArtifactDownloadCard';
+import { FileOutputCard } from '@/src/downloads/FileOutputCard';
+import { InteractiveMessageRenderer } from '@/src/interactive/renderer/InteractiveMessageRenderer';
+import type { InteractiveAction } from '@/src/interactive/schemas/protocol';
+import { formatUserErrorMessage } from '@/src/utils/errorTranslator';
+import { liveClusterClient } from '@/src/realtime/LiveStateManager';
+import { taskManager } from '@/src/tasks/TaskManager';
 import { pickFilesWithSafOrWeb } from '@/src/services/safBridge';
 import { getModelById } from '@/src/providers/orchestrator';
 import { t } from '@/src/utils/i18n';
@@ -39,6 +45,7 @@ export function ChatPage() {
     removeDraftAttachment,
     importFiles,
     setStatusBanner,
+    setActivePage,
   } = useAppStore();
 
   const lang = settings.language;
@@ -92,6 +99,47 @@ export function ChatPage() {
       setTimeout(() => setCopiedMsgId(null), 1800);
     } catch {
       // Clipboard blocked
+    }
+  };
+
+  const handleInteractiveAction = async (action: InteractiveAction) => {
+    switch (action.type) {
+      case 'send_prompt':
+      case 'submit_form':
+        if (action.prompt) {
+          await sendMessage(action.prompt);
+        }
+        break;
+      case 'run_cluster_action':
+        if (action.clusterCommand) {
+          await liveClusterClient.executeClusterCommand(action.clusterCommand, action.clusterParams);
+        }
+        break;
+      case 'navigate_page':
+        if (action.page) {
+          setActivePage(action.page);
+        }
+        break;
+      case 'retry_last':
+        await regenerateLastResponse();
+        break;
+      case 'cancel_task':
+        if (action.taskId) {
+          await taskManager.cancelTask(action.taskId);
+        }
+        break;
+      case 'copy_text':
+        if (action.text) {
+          try {
+            await navigator.clipboard.writeText(action.text);
+          } catch {}
+        }
+        break;
+      case 'open_url':
+        if (action.url) {
+          window.open(action.url, '_blank', 'noopener,noreferrer');
+        }
+        break;
     }
   };
 
@@ -185,43 +233,72 @@ export function ChatPage() {
 
               return (
                 <div key={msg.id} className="flex flex-col gap-2">
-                  <div
-                    className={`rounded-2xl px-1 py-1 ${
-                      msg.isError
-                        ? 'border border-rose-200 bg-rose-50/70 p-4 text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/30 dark:text-rose-200'
-                        : ''
-                    }`}
-                  >
-                    {!msg.isError && (settings.showThinkingProcess || msg.thinkingContent) && (
-                      <ThinkingBlock
-                        thinkingContent={msg.thinkingContent}
-                        thinkingDurationMs={msg.thinkingDurationMs}
-                        isCurrentlyThinking={isGenerating && isLastAssistant}
-                        hasAnswerStarted={Boolean(msg.content)}
-                      />
-                    )}
-
-                    {!msg.isError && msg.toolActivities && msg.toolActivities.length > 0 && (
-                      <ToolActivityBlock
-                        activities={msg.toolActivities}
-                        isStreaming={isGenerating && isLastAssistant}
-                      />
-                    )}
-
-                    {msg.content ? (
-                      <MarkdownMessage content={msg.content} />
-                    ) : (
-                      isGenerating &&
-                      isLastAssistant &&
-                      !settings.showThinkingProcess && (
-                        <div className="flex items-center gap-2 py-2 text-sm text-slate-500 dark:text-slate-400">
-                          <span className="inline-block h-4 w-1.5 animate-pulse bg-teal-600 dark:bg-teal-400" />
+                  <div className="rounded-2xl px-1 py-1">
+                    {msg.isError ? (
+                      <div className="flex items-start gap-3 rounded-2xl border border-rose-200 bg-rose-50/90 p-4 text-sm leading-relaxed text-rose-900 shadow-xs dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200">
+                        <div className="mt-0.5 shrink-0 rounded-full bg-rose-200/80 p-1.5 text-rose-800 dark:bg-rose-900/80 dark:text-rose-200">
+                          <AlertTriangle className="h-4 w-4" />
                         </div>
-                      )
-                    )}
+                        <div className="flex-1 space-y-2">
+                          <div className="font-semibold">{lang === 'ar' ? 'تنبيه في الخدمة' : 'Service Notice'}</div>
+                          <p className="whitespace-pre-wrap">{formatUserErrorMessage(msg.content, lang, msg.errorCode)}</p>
+                          <div className="pt-1">
+                            <button
+                              type="button"
+                              onClick={() => void regenerateLastResponse()}
+                              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-rose-300 bg-white px-3 py-1.5 text-xs font-medium text-rose-900 shadow-xs transition hover:bg-rose-100 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-200 dark:hover:bg-slate-800"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                              <span>{lang === 'ar' ? 'إعادة المحاولة' : 'Retry'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        {(settings.showThinkingProcess || msg.thinkingContent) && (
+                          <ThinkingBlock
+                            thinkingContent={msg.thinkingContent}
+                            thinkingDurationMs={msg.thinkingDurationMs}
+                            isCurrentlyThinking={isGenerating && isLastAssistant}
+                            hasAnswerStarted={Boolean(msg.content)}
+                          />
+                        )}
 
-                    {!msg.isError && msg.generatedArtifacts && msg.generatedArtifacts.length > 0 && (
-                      <ArtifactDownloadCard artifacts={msg.generatedArtifacts} />
+                        {msg.toolActivities && msg.toolActivities.length > 0 && (
+                          <ToolActivityBlock
+                            activities={msg.toolActivities}
+                            isStreaming={isGenerating && isLastAssistant}
+                          />
+                        )}
+
+                        {msg.content ? (
+                          <MarkdownMessage content={msg.content} />
+                        ) : (
+                          isGenerating &&
+                          isLastAssistant &&
+                          !settings.showThinkingProcess && (
+                            <div className="flex items-center gap-2 py-2 text-sm text-slate-500 dark:text-slate-400">
+                              <span className="inline-block h-4 w-1.5 animate-pulse bg-teal-600 dark:bg-teal-400" />
+                            </div>
+                          )
+                        )}
+
+                        {msg.uiBlocks && msg.uiBlocks.length > 0 && (
+                          <div className="mt-3">
+                            <InteractiveMessageRenderer
+                              blocks={msg.uiBlocks}
+                              onAction={handleInteractiveAction}
+                            />
+                          </div>
+                        )}
+
+                        {msg.generatedArtifacts && msg.generatedArtifacts.length > 0 && (
+                          <div className="mt-3">
+                            <FileOutputCard artifacts={msg.generatedArtifacts} />
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
 

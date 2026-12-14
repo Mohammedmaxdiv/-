@@ -7,6 +7,7 @@ import { ChatsPage } from '@/src/pages/ChatsPage';
 import { MultiDevicePage } from '@/src/pages/MultiDevicePage';
 import { ApiKeysPage } from '@/src/pages/ApiKeysPage';
 import { FilesPage } from '@/src/pages/FilesPage';
+import { TasksPage } from '@/src/pages/TasksPage';
 import { SettingsPage } from '@/src/pages/SettingsPage';
 
 export default function App() {
@@ -33,6 +34,7 @@ export default function App() {
 
       {activePage === 'chat' && <ChatPage />}
       {activePage === 'chats' && <ChatsPage />}
+      {activePage === 'tasks' && <TasksPage />}
       {activePage === 'multi-device' && <MultiDevicePage />}
       {activePage === 'api-keys' && <ApiKeysPage />}
       {activePage === 'files' && <FilesPage />}

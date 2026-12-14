@@ -54,9 +54,10 @@ export function TopBar() {
   })();
 
   const allModels = getAllModels();
-  const pageTitleMap = {
+  const pageTitleMap: Record<string, string> = {
     chat: t(lang, 'appName'),
     chats: t(lang, 'chats'),
+    tasks: t(lang, 'tasksMonitor'),
     'multi-device': t(lang, 'multiDevice'),
     'api-keys': t(lang, 'apiKeys'),
     files: t(lang, 'files'),

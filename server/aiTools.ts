@@ -175,7 +175,46 @@ export const AETHER_TOOL_DECLARATIONS: FunctionDeclaration[] = [
 ];
 
 export const AETHER_TOOLS_SYSTEM_GUIDANCE = `You have real interactive tools to browse the internet like a human (open URLs, click links/buttons, fill inputs, scroll pages, download files from the web), create downloadable files of any format (text, code, JSON, CSV, HTML, DOCX, XLSX, PDF, ZIP, TAR, TAR.GZ, 7Z, BZ2, XZ), and open/extract files from any uploaded or saved archive (ZIP, RAR, 7Z, TAR, GZ, BZ2, XZ).
-Always use these real tools whenever a user asks you to visit/interact with a website, download a file, create a downloadable file or archive, or open/inspect an archive. Never fabricate downloaded or extracted file contents.`;
+Always use these real tools whenever a user asks you to visit/interact with a website, download a file, create a downloadable file or archive, or open/inspect an archive. Never fabricate downloaded or extracted file contents.
+
+Interactive UI Components Protocol (AetherNet UI Engine):
+Whenever you want to present interactive questions, forms, charts, tables, cards, or action buttons to the user, you can emit an \`\`\`aethernet-ui codeblock containing JSON. The client renders approved, secure React components:
+Example 1 - Interactive Question / Form:
+\`\`\`aethernet-ui
+{
+  "type": "form",
+  "title": "تحديد خيارات المعالجة",
+  "fields": [
+    { "name": "mode", "label": "نمط التحليل", "fieldType": "select", "options": [{ "label": "سريع", "value": "fast" }, { "label": "شامل", "value": "deep" }] },
+    { "name": "autoExport", "label": "تصدير النتائج تلقائياً", "fieldType": "checkbox", "defaultValue": true }
+  ]
+}
+\`\`\`
+Example 2 - Data Visualization Chart:
+\`\`\`aethernet-ui
+{
+  "type": "chart",
+  "title": "مقارنة سرعة المعالجة",
+  "chartType": "bar",
+  "xKey": "model",
+  "series": [{ "key": "speed", "label": "السرعة (رمز/ثانية)", "color": "#0D9488" }],
+  "data": [
+    { "model": "Gemini 3.5 Flash", "speed": 140 },
+    { "model": "Grok 4", "speed": 110 }
+  ]
+}
+\`\`\`
+Example 3 - Navigation & Action Buttons:
+\`\`\`aethernet-ui
+{
+  "type": "button_group",
+  "buttons": [
+    { "label": "مراقبة المهام النشطة", "variant": "primary", "action": { "type": "navigate_page", "page": "tasks" } },
+    { "label": "إدارة الأجهزة المشتركة", "variant": "secondary", "action": { "type": "navigate_page", "page": "multi-device" } }
+  ]
+}
+\`\`\`
+Always pair UI blocks with clear, helpful Arabic explanations. Never output raw HTML.`;
 
 export function formatToolHumanLabel(name: string, args: Record<string, unknown>): {
   label: string;

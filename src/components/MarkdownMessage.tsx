@@ -77,6 +77,8 @@ function CodeBlock({ className, children }: CodeBlockProps) {
 }
 
 export function MarkdownMessage({ content }: { content: string }) {
+  const sanitizedContent = content.replace(/```aethernet-ui[\s\S]*?```/g, '').trim();
+
   return (
     <div className="prose-container space-y-3 text-[15px] leading-7 text-slate-800 dark:text-slate-100">
       <ReactMarkdown
@@ -119,7 +121,7 @@ export function MarkdownMessage({ content }: { content: string }) {
           ),
         }}
       >
-        {content}
+        {sanitizedContent}
       </ReactMarkdown>
     </div>
   );

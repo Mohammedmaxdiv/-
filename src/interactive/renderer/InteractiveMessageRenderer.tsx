@@ -10,9 +10,10 @@ import { notificationManager } from '@/src/notifications/NotificationManager';
 
 interface InteractiveMessageRendererProps {
   blocks?: InteractiveBlock[];
+  onAction?: (action: InteractiveAction) => void | Promise<void>;
 }
 
-export function InteractiveMessageRenderer({ blocks }: InteractiveMessageRendererProps) {
+export function InteractiveMessageRenderer({ blocks, onAction }: InteractiveMessageRendererProps) {
   const {
     settings,
     sendMessage,
@@ -32,6 +33,9 @@ export function InteractiveMessageRenderer({ blocks }: InteractiveMessageRendere
   if (!blocks || blocks.length === 0) return null;
 
   const executeConfirmedAction = async (action: InteractiveAction) => {
+    if (onAction) {
+      await onAction(action);
+    }
     switch (action.type) {
       case 'send_prompt':
       case 'submit_form':

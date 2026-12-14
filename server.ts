@@ -576,6 +576,11 @@ export function createServerApp() {
 
 async function startServer() {
   const app = createServerApp();
+  const http = await import('http');
+  const server = http.createServer(app);
+
+  const { clusterHub } = await import('./server/clusterHub.ts');
+  clusterHub.attachToHttpServer(server, PORT);
 
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
@@ -592,7 +597,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  server.listen(PORT, '0.0.0.0', () => {
     console.log(`AetherNet AI server listening on http://0.0.0.0:${PORT}`);
   });
 }

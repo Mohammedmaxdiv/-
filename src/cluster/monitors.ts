@@ -45,12 +45,16 @@ export class ResourceMonitor {
     return {
       timestamp: Date.now(),
       cpuLogicalCores: typeof nav?.hardwareConcurrency === 'number' ? nav.hardwareConcurrency : null,
+      cpuUsagePercent: null,
       deviceMemoryApproxGb: typeof nav?.deviceMemory === 'number' ? nav.deviceMemory : null,
+      ramTotalMb: null,
+      ramAvailableMb: null,
+      ramUsedMb: null,
       jsHeapUsedMb: mem ? Math.round((mem.usedJSHeapSize / (1024 * 1024)) * 10) / 10 : null,
       jsHeapLimitMb: mem ? Math.round((mem.jsHeapSizeLimit / (1024 * 1024)) * 10) / 10 : null,
       batteryLevelPercent,
       batteryCharging,
-      thermalCelsius: null, // Requires Android PowerManager/ThermalService native plugin (Phase 2)
+      thermalCelsius: null,
       platformLabel: typeof nav?.platform === 'string' && nav.platform ? nav.platform : 'Unknown',
     };
   }
